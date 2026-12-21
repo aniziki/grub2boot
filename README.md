@@ -4,7 +4,7 @@
 [CVE-2026-92728](https://www.cve.org/CVERecord?id=CVE-2026-92728) against
 `grub-efi-amd64-signed` 1.202.5+2.12-1ubuntu7.3. The target polls HTTP for
 operator commands and returns their output in session-bound EtherType `0x88b6`
-frames. The demo ends by booting a signed Linux kernel under Secure Boot.
+frames.
 
 ## Quick start
 
