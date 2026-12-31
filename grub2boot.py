@@ -2,6 +2,7 @@
 
 import argparse, base64, gzip, hashlib, ipaddress, json, os, pwd, re, secrets, shutil, zlib
 import select, signal, socket, stat, struct, subprocess, sys, tempfile, time
+import urllib.error, urllib.request
 from pathlib import Path
 
 
@@ -90,6 +91,7 @@ PREPARE_PACKAGES = (
     ("linux-image-6.8.0-142-generic", "6.8.0-142.142", "51772494d46f23d0fad486c7bcd59e21727ec59b9b1894f9c6b4d61ca1899d3c"),
     ("busybox-static", "1:1.36.1-6ubuntu3.1", "944b2728f53ceb3916cec2c962873c9951e612408099601751db2a0a5d81e0ed"),
 )
+LAUNCHPAD_FILES = "https://launchpad.net/ubuntu/+archive/primary/+files/"
 PREPARED_KERNEL_SHA256 = "cd5fcfd260b91782637b7b4e221a48e656358f6eef549602540e62380b6f2f2c"
 PREPARED_INITRD_SHA256 = "cf5f1a8910c7f7924a43b6deab85240e030cea064c8ad0dc46a65fdcb6fb40fd"
 VARS_PATCH_BASE_SHA256 = "a9b2b13aba3d4629593913471af7545bd8eef1d414f33cab4c86fff7d5bc09b9"
@@ -195,6 +197,26 @@ def verify_prepared_assets(directory, profile):
             raise ProtocolError(f"prepared asset mismatch: {name}")
 
 
+def launchpad_download(package, version, stage):
+    bare = version.split(":", 1)[-1]
+    for arch in ("amd64", "all"):
+        name = f"{package}_{bare}_{arch}.deb"
+        archive = stage / name
+        try:
+            with urllib.request.urlopen(LAUNCHPAD_FILES + name, timeout=120) as response, \
+                    archive.open("wb") as output:
+                shutil.copyfileobj(response, output)
+            return archive
+        except urllib.error.HTTPError as error:
+            archive.unlink(missing_ok=True)
+            if error.code != 404:
+                raise ProtocolError(f"Launchpad download failed: {name}: HTTP {error.code}")
+        except OSError as error:
+            archive.unlink(missing_ok=True)
+            raise ProtocolError(f"Launchpad download failed: {name}: {error}")
+    raise ProtocolError(f"package not found on Launchpad: {package}={version}")
+
+
 def prepare_assets(directory, profile_id):
     if profile_id not in (DEFAULT_PROFILE, "x86-b457801e-ubuntu-ovmf-tcg-512m"):
         raise ProtocolError("prepare supports the Ubuntu OVMF profiles")
@@ -214,11 +236,13 @@ def prepare_assets(directory, profile_id):
         for package, version, expected in PREPARE_PACKAGES:
             print(f"download: {package}={version}", flush=True)
             before = set(stage.glob("*.deb"))
-            subprocess.run(["apt-get", "download", f"{package}={version}"],
-                           cwd=stage, check=True)
+            apt = subprocess.run(["apt-get", "download", f"{package}={version}"], cwd=stage)
             files = set(stage.glob("*.deb")) - before
-            if len(files) != 1:
-                raise ProtocolError(f"expected one package archive: {package}")
+            if apt.returncode != 0 or len(files) != 1:
+                for leftover in files:
+                    leftover.unlink()
+                print(f"download: {package}={version} from Launchpad", flush=True)
+                files = {launchpad_download(package, version, stage)}
             archive = files.pop()
             if sha256_file(archive) != expected:
                 raise ProtocolError(f"package hash mismatch: {package}")
@@ -1673,7 +1697,7 @@ def cli(argv=None):
                       choices=(DEFAULT_PROFILE, "x86-b457801e-ubuntu-ovmf-tcg-512m"))
     prep.add_argument("--assets", type=Path, default=Path("assets"))
 
-    demo = sp.add_parser("demo", help="fresh control, interactive shell, Linux handoff, control")
+    demo = sp.add_parser("demo", help="control boot, interactive shell with Linux handoff, control boot")
     demo.add_argument("--assets", type=Path, default=Path("assets"))
     demo.add_argument("--output", type=Path)
     demo.add_argument("--command", action="append", default=[])
@@ -1704,7 +1728,7 @@ def cli(argv=None):
     sh.add_argument("--target-mac", default="52:54:00:12:34:56")
     sh.add_argument("--max-seconds", type=float, default=90)
 
-    cp = sp.add_parser("control", help="matched non-triggering control epoch")
+    cp = sp.add_parser("control", help="control boot that does not trigger the bug")
     cp.add_argument("--profile", required=True)
     cp.add_argument("--assets", type=Path, help="asset directory")
     for a in ("--grub","--firmware","--vars","--shim","--mm"):
